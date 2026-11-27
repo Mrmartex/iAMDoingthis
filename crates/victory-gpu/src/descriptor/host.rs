@@ -2625,18 +2625,70 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        let op = if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            Some((frame, due, seen))
         } else {
-            textures.remove(index);
+            None
+        };
+        // Inside [`HostHeap::batch_textures`] of this heap: noted, put in at its end.
+        let me = self as *const HostHeap as usize;
+        let noted = TEXTURE_BATCH.with_borrow_mut(|batch| match batch {
+            Some((heap, ops)) if *heap == me => {
+                ops.push((index, op));
+                true
+            }
+            _ => false,
+        });
+        if noted {
+            return;
         }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        match op {
+            Some((frame, due, seen)) => textures.written(index, frame, due, seen),
+            None => textures.remove(index),
+        }
+    }
+
+    /// Runs `f`, with the texture queue's parts of the slots it writes in this
+    /// heap ([`HostHeap::queue_texture`]) put in together at its end, under one
+    /// lock (`VICTORY_TEXTURE_BATCH=0`: each under its own, as before; A/B-able
+    /// by that name). The heaps' records' threads took the queue's lock for
+    /// every slot they mirrored, against each other and the threads that
+    /// translate lists: the largest wait of a round of the records (run m_tl).
+    /// A slot is written by one thread at a time, so its own order is kept.
+    pub(crate) fn batch_textures<R>(&self, f: impl FnOnce() -> R) -> R {
+        if !texture_batch() || TEXTURE_BATCH.with_borrow(|b| b.is_some()) {
+            return f();
+        }
+        let me = self as *const HostHeap as usize;
+        TEXTURE_BATCH.with_borrow_mut(|b| *b = Some((me, Vec::new())));
+        // (Put in even if `f` panics.)
+        struct Put<'a>(&'a HostHeap);
+        impl Drop for Put<'_> {
+            fn drop(&mut self) {
+                let Some((_, ops)) = TEXTURE_BATCH.with_borrow_mut(Option::take) else {
+                    return;
+                };
+                if ops.is_empty() {
+                    return;
+                }
+                let mut textures = self.0.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for (index, op) in ops {
+                    match op {
+                        Some((frame, due, seen)) => textures.written(index, frame, due, seen),
+                        None => textures.remove(index),
+                    }
+                }
+            }
+        }
+        let _put = Put(self);
+        f()
     }
 
     /// Title slot `index` lies in a table a draw reads or had made afresh:
@@ -2848,7 +2900,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -2925,6 +2977,31 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::keep`] of a resource the caller holds: no reference is
+    /// taken (nor let go) when the slot views it already. Every slot write took
+    /// one and gave it back at once, the same few resources' counts across the
+    /// threads that translate lists (`keep` ~5 % of their samples, run pr_diag2).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::pick("VICTORY_KEEP_REF") == Some(false) {
+            return self.keep(index, resource.cloned());
+        }
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -2958,7 +3035,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3001,7 +3078,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3089,7 +3166,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3137,7 +3214,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -6158,4 +6235,21 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+thread_local! {
+    /// [`HostHeap::batch_textures`] under way on this thread: the heap, and
+    /// the texture queue's parts noted (slot, then frame, due and seen of a
+    /// write, or none for a removal).
+    static TEXTURE_BATCH: std::cell::RefCell<Option<(usize, Vec<(u32, Option<(u64, u64, bool)>)>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether [`HostHeap::batch_textures`] batches (`VICTORY_TEXTURE_BATCH=0`: not).
+fn texture_batch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_BATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BATCH").is_none_or(|v| v != "0"))
 }

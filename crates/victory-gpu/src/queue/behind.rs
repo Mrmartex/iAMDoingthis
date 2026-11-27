@@ -718,6 +718,11 @@ fn runs_most() -> usize {
 /// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
 /// 0: both are).
 fn frames_most() -> usize {
+    // With `VICTORY_AB=..,VICTORY_SUBMIT_FRAMES3`: 3 while on (one run measures it).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_SUBMIT_FRAMES3") == Some(true) {
+        return 3;
+    }
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
@@ -767,6 +772,9 @@ fn started() -> bool {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
+            // The thread a frame waits for now: a core of its own with
+            // `VICTORY_LANE_CORE=1`, also where all cores are alike.
+            crate::cores::the_submitting_thread("ours");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {

@@ -576,6 +576,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !behind::on() {
+            crate::cores::title_submitter();
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1081,6 +1084,12 @@ fn frame_ends() {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
             crate::cores::settle();
+        }
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_PRIORITY") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::raise_submitter(crate::cores::submit_priority());
         }
     }
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {

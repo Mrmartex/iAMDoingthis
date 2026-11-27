@@ -26,7 +26,7 @@ const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
-const BASE_H: u32 = 334;
+const BASE_H: u32 = 354;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -422,7 +422,7 @@ impl CpuMeter {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 14;
 
 impl Counters {
     fn now() -> Counters {
@@ -444,6 +444,9 @@ impl Counters {
             crate::draw::dropped_now(),
             record_ns,
             crate::draw::drawn(),
+            get(&super::LATE_STATS[12]),
+            get(&super::MAPPED[1]),
+            u64::from(process_page_faults()),
         ])
     }
 
@@ -488,6 +491,11 @@ struct Snapshot {
     sys_ram_total_gb: f64,
     sys_commit_gb: f64,
     history_ms: Vec<f32>,
+    /// Per frame: ms waited for the card in settles, ms waited for new card
+    /// memory to be mapped, page faults.
+    settle_ms: f64,
+    map_ms: f64,
+    faults: f64,
 }
 
 fn fps_color(fps: f64) -> [u8; 3] {
@@ -640,7 +648,143 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     );
     c.text_sep(val_x, 308, 2, WHITE, &trunc(&ram_line, max_chars));
 
+    // WAIT: what a frame waited for, per frame.
+    c.text(14, 328, 2, LABEL, "WAIT");
+    let wait_line = format!("SETTLE {:.1} | MAP {:.1} | PF {:.0}K", s.settle_ms, s.map_ms, s.faults / 1000.0);
+    let wait_col = if s.settle_ms + s.map_ms > 8.0 { ORANGE } else { WHITE };
+    c.text_sep(val_x, 328, 2, wait_col, &trunc(&wait_line, max_chars));
+
     c
+}
+
+/// Page faults of this process so far (they wrap at 2^32).
+fn process_page_faults() -> u32 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PageFaultCount
+}
+
+/// CPU time of this process so far, in 100 ns units (all threads).
+fn process_cpu_100ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut t;
+    // SAFETY: our own process; four out parameters.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) } == 0 {
+        return 0;
+    }
+    let v = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    v(kernel) + v(user)
+}
+
+/// Every presented frame as a line of a CSV file (`VICTORY_FRAMELOG=1`, on
+/// with the panel; `=0` off; the folder `VICTORY_FRAMELOG_DIR`, `framelog`
+/// beside the working directory): what it took and what it waited for, so
+/// that a stutter seen while playing can be read back afterwards.
+struct FrameLog {
+    out: std::io::BufWriter<std::fs::File>,
+    start: Instant,
+    last: Instant,
+    flushed: Instant,
+    before: [u64; LOG_COUNTERS],
+}
+
+const LOG_COUNTERS: usize = 11;
+
+fn log_counters() -> [u64; LOG_COUNTERS] {
+    use super::{CARD_CLOCK_US, COPY_BACK, LATE_STATS, MAPPED};
+    let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    [
+        super::worked(),
+        get(&CARD_CLOCK_US[0]),
+        get(&LATE_STATS[12]),
+        get(&LATE_STATS[1]),
+        get(&MAPPED[0]),
+        get(&MAPPED[1]),
+        u64::from(process_page_faults()),
+        process_cpu_100ns(),
+        get(&crate::shadow::CARD_STATS[0]),
+        get(&COPY_BACK[1]),
+        crate::draw::drawn(),
+    ]
+}
+
+impl FrameLog {
+    fn open() -> Option<FrameLog> {
+        let on = std::env::var("VICTORY_FRAMELOG").map_or_else(|_| asked(), |v| v != "0");
+        if !on {
+            return None;
+        }
+        let dir = std::env::var("VICTORY_FRAMELOG_DIR").unwrap_or_else(|_| "framelog".into());
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let path = std::path::Path::new(&dir).join(format!("frames-{stamp}.csv"));
+        let file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "no frame log");
+                return None;
+            }
+        };
+        tracing::warn!(path = %path.display(), "frame log");
+        let mut out = std::io::BufWriter::new(file);
+        use std::io::Write;
+        let _ = writeln!(
+            out,
+            "t_s,frame_ms,submit_ms,gpu_busy_ms,settle_wait_ms,settles,map_waits,map_ms,page_faults,cpu_ms,card_up_kb,copy_back_kb,draws,avail_ram_mb,private_mb"
+        );
+        let now = Instant::now();
+        Some(FrameLog { out, start: now, last: now, flushed: now, before: log_counters() })
+    }
+
+    fn frame(&mut self) {
+        use std::io::Write;
+        let now = Instant::now();
+        let ms = (now - self.last).as_secs_f64() * 1e3;
+        self.last = now;
+        let c = log_counters();
+        let mut d = [0u64; LOG_COUNTERS];
+        for i in 0..LOG_COUNTERS {
+            let (was, is) = (self.before[i], c[i]);
+            // (The counters go back to 0 with the frame-rate line; the page
+            // faults wrap.)
+            d[i] = if i == 6 { (is as u32).wrapping_sub(was as u32).into() } else if is >= was { is - was } else { is };
+        }
+        self.before = c;
+        let idle_ms = (d[1] as f64 / 1e3).min(ms);
+        let (_, total, _, _) = system_memory();
+        let used = system_memory().0;
+        let _ = writeln!(
+            self.out,
+            "{:.3},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{},{:.1},{},{},{},{},{}",
+            (now - self.start).as_secs_f64(),
+            ms,
+            d[0] as f64 / 1e3,
+            ms - idle_ms,
+            d[2] as f64 / 1e3,
+            d[3],
+            d[4],
+            d[5] as f64 / 1e3,
+            d[6],
+            d[7] as f64 / 1e4,
+            d[8] >> 10,
+            d[9] >> 10,
+            d[10],
+            total.saturating_sub(used) >> 20,
+            process_private_bytes() >> 20,
+        );
+        if now - self.flushed >= Duration::from_secs(1) {
+            let _ = self.out.flush();
+            self.flushed = now;
+        }
+    }
 }
 
 /// The buffers of a box that size and format.
@@ -716,6 +860,7 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    log: Option<FrameLog>,
 }
 
 impl Panel {
@@ -735,12 +880,16 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            log: FrameLog::open(),
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        if let Some(log) = &mut self.log {
+            log.frame();
+        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -834,6 +983,9 @@ impl Panel {
             sys_ram_total_gb: gb(sys_total),
             sys_commit_gb: gb(sys_commit),
             history_ms: self.history.iter().copied().collect(),
+            settle_ms: c[11] / 1e3,
+            map_ms: c[12] / 1e3,
+            faults: c[13],
         });
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);

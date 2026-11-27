@@ -81,3 +81,18 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# This PC's build (Ryzen 5 7600 + RX 7800 XT): the diag build's switches and
+# keys with release code generation, whole-program LTO and no unwinding cost.
+# `set RUSTFLAGS=-C target-cpu=native` and
+# `cargo build --profile fast -p victory --features diagnostics`.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+# The play build: as fast, without the diagnostics feature (only VICTORY_KEYS kept, for measuring).
+[profile.play]
+inherits = "fast"
+

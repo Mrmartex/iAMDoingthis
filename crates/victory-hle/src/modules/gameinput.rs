@@ -1117,6 +1117,247 @@ pub(crate) fn module() -> HleModule {
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
+    /// A PlayStation pad (DualSense, DualSense Edge, DualShock 4) read as HID,
+    /// over USB or Bluetooth, in the first slot when it has no XInput pad
+    /// (`VICTORY_DUALSENSE=0`: not looked for). Its buttons as the Xbox pad's
+    /// at the same places: cross A, circle B, square X, triangle Y, Options
+    /// Menu, Create (and the touchpad's click) View. No rumble.
+    mod dualsense {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+            DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SetupDiDestroyDeviceInfoList,
+            SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        };
+        use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+            HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes,
+            HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps,
+        };
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        };
+
+        use super::super::*;
+
+        const SONY: u16 = 0x054C;
+        /// DualSense, DualSense Edge, DualShock 4 (two models).
+        const PADS: [u16; 4] = [0x0CE6, 0x0DF2, 0x05C4, 0x09CC];
+
+        /// The last reading, and when; `None` while no pad is read.
+        static LAST: Mutex<Option<(PadState, Instant)>> = Mutex::new(None);
+
+        fn wanted() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_DUALSENSE").is_none_or(|v| v != "0"))
+        }
+
+        /// The pad's state, if one is read (the reader is started at the first call).
+        pub(in super::super) fn pad() -> Option<PadState> {
+            if !wanted() {
+                return None;
+            }
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new().name("victory-dualsense".into()).spawn(serve);
+            });
+            let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+            // (A pad that stopped reporting for a second is gone.)
+            last.filter(|(_, at)| at.elapsed() < Duration::from_secs(1)).map(|(pad, _)| pad)
+        }
+
+        /// Finds a pad, reads it until it goes, and looks again.
+        fn serve() {
+            loop {
+                if let Some((handle, length, ds4)) = open() {
+                    tracing::info!(ds4, "a PlayStation pad is read as the first pad (VICTORY_DUALSENSE)");
+                    read(handle, length, ds4);
+                    // SAFETY: opened by open.
+                    unsafe { CloseHandle(handle) };
+                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    tracing::info!("the PlayStation pad went");
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+
+        /// The first Sony pad among the HID devices: its handle and input report length.
+        fn open() -> Option<(HANDLE, usize, bool)> {
+            let mut guid = unsafe { std::mem::zeroed() };
+            // SAFETY: writes the GUID.
+            unsafe { HidD_GetHidGuid(&mut guid) };
+            // SAFETY: a list of present HID interfaces, destroyed below.
+            let set = unsafe { SetupDiGetClassDevsW(&guid, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+            if set == -1 {
+                return None;
+            }
+            let mut found = None;
+            for index in 0.. {
+                let mut data: SP_DEVICE_INTERFACE_DATA = unsafe { std::mem::zeroed() };
+                data.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+                // SAFETY: the set above, a sized structure.
+                if unsafe { SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &guid, index, &mut data) } == 0 {
+                    break;
+                }
+                // The detail: cbSize (8 on x64) and the path from byte 4.
+                let mut detail = vec![0u64; 512];
+                // SAFETY: the buffer is aligned and large enough for the header.
+                unsafe { (detail.as_mut_ptr() as *mut u32).write(8) };
+                let mut needed = 0u32;
+                // SAFETY: a buffer of that size.
+                let ok = unsafe {
+                    SetupDiGetDeviceInterfaceDetailW(set, &data, detail.as_mut_ptr().cast(), (detail.len() * 8) as u32, &mut needed, std::ptr::null_mut())
+                };
+                if ok == 0 {
+                    continue;
+                }
+                // SAFETY: a nul-terminated wide path inside the buffer, from byte 4.
+                let path = unsafe { (detail.as_ptr() as *const u8).add(4) as *const u16 };
+                // SAFETY: a device path; access for reading (and writing, for the feature report).
+                let mut handle = unsafe {
+                    CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    // SAFETY: as above, reading only.
+                    handle = unsafe { CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+                }
+                if handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut attributes: HIDD_ATTRIBUTES = unsafe { std::mem::zeroed() };
+                attributes.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
+                // SAFETY: an open HID device, a sized structure.
+                let sony = unsafe { HidD_GetAttributes(handle, &mut attributes) }
+                    && attributes.VendorID == SONY
+                    && PADS.contains(&attributes.ProductID);
+                let length = sony.then(|| input_length(handle)).flatten();
+                match length {
+                    Some(length) if length >= 10 => {
+                        // Over Bluetooth a DualSense sends its full report (0x31)
+                        // once its calibration feature report has been read.
+                        let mut feature = [0u8; 41];
+                        feature[0] = 0x05;
+                        // SAFETY: a buffer of that length.
+                        unsafe { HidD_GetFeature(handle, feature.as_mut_ptr().cast(), feature.len() as u32) };
+                        found = Some((handle, length, matches!(attributes.ProductID, 0x05C4 | 0x09CC)));
+                        break;
+                    }
+                    // SAFETY: opened above.
+                    _ => unsafe {
+                        CloseHandle(handle);
+                    },
+                }
+            }
+            // SAFETY: the set made above.
+            unsafe { SetupDiDestroyDeviceInfoList(set) };
+            found
+        }
+
+        fn input_length(handle: HANDLE) -> Option<usize> {
+            let mut data = 0isize;
+            // SAFETY: an open HID device.
+            if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
+                return None;
+            }
+            let mut caps: HIDP_CAPS = unsafe { std::mem::zeroed() };
+            // SAFETY: the preparsed data just taken, freed right after.
+            let status = unsafe { HidP_GetCaps(data, &mut caps) };
+            unsafe { HidD_FreePreparsedData(data) };
+            (status == HIDP_STATUS_SUCCESS).then_some(usize::from(caps.InputReportByteLength))
+        }
+
+        /// Reads reports until the pad goes.
+        fn read(handle: HANDLE, length: usize, ds4: bool) {
+            let mut report = vec![0u8; length.max(64)];
+            loop {
+                let mut got = 0u32;
+                // SAFETY: an open device, a buffer of at least the report length.
+                if unsafe { ReadFile(handle, report.as_mut_ptr().cast(), length as u32, &mut got, std::ptr::null_mut()) } == 0 {
+                    return;
+                }
+                if let Some(pad) = parse(&report[..got as usize], ds4) {
+                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((pad, Instant::now()));
+                }
+            }
+        }
+
+        /// A report. DualSense: USB (0x01, 64 bytes), Bluetooth full (0x31)
+        /// or simple (0x01, 10 bytes). DualShock 4 (`ds4`): USB (0x01) laid
+        /// out as the DualSense's simple one, Bluetooth (0x11) two bytes on.
+        pub(in super::super) fn parse(r: &[u8], ds4: bool) -> Option<PadState> {
+            // (sticks, triggers, the three button bytes) by where they lie.
+            let (sticks, triggers, buttons) = match (r.first()?, r.len(), ds4) {
+                (0x01, n, false) if n >= 11 => (1, 5, 8),
+                (0x01, n, _) if n >= 10 => (1, 8, 5),
+                (0x31, n, false) if n >= 12 => (2, 6, 9),
+                (0x11, n, true) if n >= 13 => (3, 10, 7),
+                _ => return None,
+            };
+            let axis = |v: u8| ((f32::from(v) - 128.0) / 127.0).clamp(-1.0, 1.0);
+            let (b0, b1, b2) = (r[buttons], r[buttons + 1], r[buttons + 2]);
+            let mut bits = 0;
+            let mut on = |pressed: bool, bit: u32| {
+                if pressed {
+                    bits |= bit;
+                }
+            };
+            on(b0 & 0x10 != 0, X); // square
+            on(b0 & 0x20 != 0, A); // cross
+            on(b0 & 0x40 != 0, B); // circle
+            on(b0 & 0x80 != 0, Y); // triangle
+            let hat = b0 & 0x0F;
+            on(matches!(hat, 7 | 0 | 1), UP);
+            on(matches!(hat, 1..=3), RIGHT);
+            on(matches!(hat, 3..=5), DOWN);
+            on(matches!(hat, 5..=7), LEFT);
+            on(b1 & 0x01 != 0, LEFT_SHOULDER);
+            on(b1 & 0x02 != 0, RIGHT_SHOULDER);
+            on(b1 & 0x10 != 0, VIEW); // Create / Share
+            on(b1 & 0x20 != 0, MENU); // Options
+            on(b1 & 0x40 != 0, LEFT_STICK);
+            on(b1 & 0x80 != 0, RIGHT_STICK);
+            on(b2 & 0x02 != 0, VIEW); // the touchpad's click
+            Some(PadState {
+                buttons: bits,
+                left_trigger: f32::from(r[triggers]) / 255.0,
+                right_trigger: f32::from(r[triggers + 1]) / 255.0,
+                left_x: axis(r[sticks]),
+                left_y: -axis(r[sticks + 1]),
+                right_x: axis(r[sticks + 2]),
+                right_y: -axis(r[sticks + 3]),
+            })
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn dualsense_reports_are_read_as_an_xbox_pad() {
+                // USB: left stick full up, cross and triangle, d-pad right, Options, R2 full.
+                let mut usb = [0u8; 64];
+                usb[..11].copy_from_slice(&[0x01, 128, 0, 128, 128, 0, 255, 0, 0x02 | 0x20 | 0x80, 0x20, 0]);
+                let pad = parse(&usb, false).unwrap();
+                assert_eq!(pad.buttons, A | Y | RIGHT | MENU);
+                assert_eq!((pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 1.0, 0.0));
+                // Bluetooth full report: the same two bytes on, hat 8 (none), L1.
+                let mut bt = [0u8; 78];
+                bt[..12].copy_from_slice(&[0x31, 0, 255, 128, 128, 128, 0, 0, 0, 0x08, 0x01, 0x02]);
+                let pad = parse(&bt, false).unwrap();
+                assert_eq!(pad.buttons, LEFT_SHOULDER | VIEW);
+                assert_eq!(pad.left_x, 1.0);
+                // DualShock 4 over USB: buttons at 5, triggers at 8.
+                let mut ds4 = [0u8; 64];
+                ds4[..10].copy_from_slice(&[0x01, 128, 128, 128, 128, 0x40 | 0x08, 0x02, 0, 0, 128]);
+                let pad = parse(&ds4, true).unwrap();
+                assert_eq!(pad.buttons, B | RIGHT_SHOULDER);
+                assert!((pad.right_trigger - 128.0 / 255.0).abs() < 1e-6);
+                assert!(parse(&[0x05, 0, 0], false).is_none());
+            }
+        }
+    }
+
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -1182,13 +1423,14 @@ mod host {
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
+                return if slot == 0 { dualsense::pad() } else { None };
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
+                // No XInput pad in the first slot: a PlayStation pad there.
+                return if slot == 0 { dualsense::pad() } else { None };
             }
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
@@ -1197,7 +1439,7 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
+            // (Also without diagnostics: this PC's play build is measured with them.)
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1209,10 +1451,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1250,7 +1489,6 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();

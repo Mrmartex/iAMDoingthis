@@ -129,8 +129,43 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Asks Windows once to keep this much of the process in memory
+/// (`VICTORY_WORKING_SET_GB`; off by default: with 20 the card was lost
+/// at ~46 s, twice, run f1 of 2026-11-27). With 4 to 5 GB of a 32 GB PC free, the system took pages off
+/// the process every 10 to 20 s and it faulted them back at once: 200,000
+/// transition faults a second, 20,000 pages read from disk, frames of 70 to
+/// 280 ms, more of them while walking (run f1, 2026-11-27). A minimum is
+/// soft: pages above it go first, and the system still takes what it must.
+fn keep_working_set() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const GIB: u64 = 1 << 30;
+        let Some(status) = memory_status() else { return };
+        let total = status.ullTotalPhys;
+        let asked = std::env::var("VICTORY_WORKING_SET_GB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let gb = asked.unwrap_or(0);
+        if gb == 0 {
+            return;
+        }
+        // (Never more than all but 8 GB of the PC's memory.)
+        let min = (gb * GIB).min(total.saturating_sub(8 * GIB));
+        let max = total.saturating_sub(2 * GIB).max(min + GIB);
+        // Flags 0: both limits soft.
+        // SAFETY: our own process; plain sizes.
+        let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, 0) } != 0;
+        if ok {
+            tracing::warn!(min_mib = min >> 20, max_mib = max >> 20, "working set kept (VICTORY_WORKING_SET_GB)");
+        } else {
+            tracing::warn!(error = std::io::Error::last_os_error().to_string(), min_mib = min >> 20, "working set not kept");
+        }
+    });
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    keep_working_set();
     if !on() {
         return;
     }

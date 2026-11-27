@@ -243,15 +243,20 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                pool.help(i)
             });
         }
         pool
     }
 
-    fn help(&self) {
+    fn help(&self, me: usize) {
         let mut state = self.state();
         loop {
+            if me >= pools_active(self.threads) {
+                // Not helping now (`VICTORY_POOLS_HALF`): looks again now and then.
+                state = self.more.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
             let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -310,6 +315,21 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
+}
+
+/// How many of a pool's `threads` (this one with them) help now: all, or
+/// with `VICTORY_AB=..,VICTORY_POOLS_HALF` while it is on, half of them (a
+/// six-core PC ran pools of 6, 6, 3 and 8 list threads beside the title's).
+fn pools_active(threads: usize) -> usize {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_POOLS_HALF") == Some(true) {
+        return threads.div_ceil(2);
+    }
+    static HALF: OnceLock<bool> = OnceLock::new();
+    if *HALF.get_or_init(|| std::env::var_os("VICTORY_POOLS_HALF").is_some_and(|v| v == "1")) {
+        return threads.div_ceil(2);
+    }
+    threads
 }
 
 /// The next number of the batch, if there is one.

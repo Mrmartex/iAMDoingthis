@@ -234,6 +234,100 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
 
+/// Called by every `ExecuteCommandLists` of the title. The first thread to
+/// submit 256 times (the title's render thread: ~29 submissions a frame, the
+/// thread a frame waits for when submissions are prepared where they are
+/// made) is raised (`VICTORY_SUBMIT_PRIORITY`: 1 above normal, 2 highest;
+/// 0, the default, leaves it) and, with `VICTORY_LANE_CORE=1`, given a core of
+/// its own, also where all cores are alike (Ryzen 5 7600: six cores, and
+/// the title's threads and ours ran on the core beside it; in submissions
+/// it ran 33 ms of 49).
+pub(crate) fn title_submitter() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let calls = CALLS.with(|c| {
+        let n = c.get().saturating_add(1);
+        c.set(n);
+        n
+    });
+    if calls != 256 || TAKEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    the_submitting_thread("the title's");
+}
+
+/// The calling thread is the one a frame waits for: the title's render thread
+/// ([`title_submitter`]), or ours that prepares submissions
+/// (`VICTORY_ASYNC_SUBMIT`, `VICTORY_THIN`: it worked 42.5 ms of a 49 ms
+/// frame in run f_thin). Once.
+pub(crate) fn the_submitting_thread(whose: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    // SAFETY: our own thread; the handle stays open.
+    let thread =
+        unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        return;
+    }
+    SUBMITTER.store(thread as usize, Ordering::Relaxed);
+    let priority = submit_priority();
+    // (0: the priority it has stays, above normal for ours.)
+    if priority != 0 {
+        raise_submitter(priority);
+    }
+    // Kept with the others that asked whether or not the core is its own now:
+    // `settle` decides, and follows the switch when it changes (`crate::ab`).
+    let lane = lane_core() && stage() > 0;
+    if stage() > 0 {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, true));
+        settle();
+    }
+    tracing::info!(whose, priority, lane, "the submitting thread (VICTORY_SUBMIT_PRIORITY, VICTORY_LANE_CORE)");
+}
+
+/// A handle of the title's submitting thread ([`title_submitter`]), 0 before.
+static SUBMITTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `VICTORY_SUBMIT_PRIORITY` (0 normal: the default, run f_ab1 had 2 at +1 ms
+/// a frame; 1 above normal, 2 highest). With `VICTORY_AB=..,VICTORY_SUBMIT_PRIORITY`: 2 when on, 0 off.
+pub(crate) fn submit_priority() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_PRIORITY") {
+        return if on { 2 } else { 0 };
+    }
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// Gives the title's submitting thread, once known, that priority.
+pub(crate) fn raise_submitter(priority: u32) {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+    let thread = SUBMITTER.load(std::sync::atomic::Ordering::Relaxed);
+    if thread == 0 {
+        return;
+    }
+    let level = match priority {
+        0 => THREAD_PRIORITY_NORMAL,
+        1 => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => THREAD_PRIORITY_HIGHEST,
+    };
+    // SAFETY: a handle kept open with the right to set it.
+    unsafe { SetThreadPriority(thread as _, level) };
+}
+
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {

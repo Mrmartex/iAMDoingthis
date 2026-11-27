@@ -5460,7 +5460,10 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        OWN_ONLY.set(true);
+        let prepared = self.submit(&[list], &[], true);
+        OWN_ONLY.set(false);
+        let Some((submitted, sent)) = prepared else {
             return 0;
         };
         let number = sent.number;
@@ -5742,9 +5745,15 @@ impl Host {
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
         let heaps_on = crate::port_journal::on();
-        let heaps_synced = match crate::port_journal::needed() {
-            0 => crate::descriptor::begin_sync_heaps(),
-            mark => crate::descriptor::begin_sync_heaps_after(mark),
+        let heaps_synced = if OWN_ONLY.get() && present_no_heaps() {
+            // The present's copy (`execute_own`): no slot of the title's
+            // heaps is read, so no round of their records is waited for.
+            crate::descriptor::SyncedHeaps::none()
+        } else {
+            match crate::port_journal::needed() {
+                0 => crate::descriptor::begin_sync_heaps(),
+                mark => crate::descriptor::begin_sync_heaps_after(mark),
+            }
         };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
@@ -9195,6 +9204,14 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The swap chain's buffers: [`BUFFERS`], or `VICTORY_SWAP_BUFFERS` (2 to 4).
+/// With two, the host's Present waited for one to come free behind a card
+/// some 80 % busy (6 ms of one frame's chain, run m_tl).
+fn swap_buffers() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(BUFFERS).clamp(2, 4))
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9692,7 +9709,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(swap_buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -9945,7 +9962,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -11439,3 +11456,25 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+thread_local! {
+    /// The submission being prepared on this thread is the present's own copy
+    /// (`Host::execute_own`), which reads no slot of the title's heaps.
+    static OWN_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the present's own submission leaves out the round of the heaps'
+/// records (`VICTORY_PRESENT_NO_HEAPS=1`; off by default: no gain in run m_pres,
+/// +1.6 ms paired; A/B-able by that name). With renderer port 7 every submission of
+/// the title found its round asked for at its submit, but the present's had
+/// no mark: it asked for a round at its preparing and waited for it, and for
+/// the one running before it (run m_full: "1.0 had no mark", the lane waited
+/// 5.8 ms a frame for the heaps' records).
+fn present_no_heaps() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_NO_HEAPS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_NO_HEAPS").is_some_and(|v| v == "1"))
+}

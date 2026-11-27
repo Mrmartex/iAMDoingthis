@@ -780,6 +780,12 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     let _all = (!held).then(Asking::hold_all);
+    // Quiet memory asked about already this frame: answered by the journal.
+    let frame = crate::frame::current();
+    let skipped = quiet_skip(&mut pieces, frame);
+    if pieces.len() < 2 && skipped.is_empty() {
+        return;
+    }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -805,6 +811,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         asked.extend(a);
         written.extend(w);
     }
+    quiet_note(&asked, &written, frame);
+    asked.extend(skipped);
     note_hot(&written);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -823,6 +831,90 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
+}
+
+/// (klbf-lab / Neptune, ported) `VICTORY_ASK_QUIET=<frames>` (0 or unset:
+/// off; A/B-able as `VICTORY_ASK_QUIET` with 8 frames when on): memory in
+/// which nothing was found written for that many frames is asked about at
+/// the first submission of a frame that refreshes it, and the journal answers
+/// for it at the others until the next frame. The kernel walks every page of
+/// a range it is asked about, and each of a frame's ~29 submissions asked
+/// about mostly the same ranges (4.9 ms a frame of the submitting thread
+/// here, run m_full).
+///
+/// What changes: a write into quiet memory after its first asking of a
+/// frame is seen by the next frame's (a list later in the same frame draws
+/// from the bytes before, once); from then on the memory is not quiet. Here a
+/// block of 1 MiB counts as asked about only where an asking covered all of
+/// it, and a range is answered by the journal only if every block it touches
+/// was, so no part of memory goes without an asking for longer than a frame.
+fn quiet_frames() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_QUIET") {
+        return if on { 8 } else { 0 };
+    }
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| std::env::var("VICTORY_ASK_QUIET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Journal pages to a block of [`quiet_frames`].
+const QUIET_BLOCK: usize = (1 << 20) / PAGE;
+
+/// Of a block: the frame an asking last covered it whole, the last frame a
+/// written page was found in it (`u64::MAX`: never).
+static QUIET: Mutex<Option<std::collections::HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+/// Since the last frame line: page ranges answered by the journal for being
+/// quiet, and asked about.
+static QUIET_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes out of `pieces` (page ranges, in order) those [`quiet_frames`]
+/// lets the journal answer for in `frame`, and returns them.
+fn quiet_skip(pieces: &mut Vec<(usize, usize)>, frame: u64) -> Vec<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let keep = quiet_frames();
+    if keep == 0 {
+        return Vec::new();
+    }
+    let held = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(blocks) = held.as_ref() else {
+        return Vec::new();
+    };
+    let quiet = |b: usize| {
+        blocks.get(&b).is_some_and(|&(asked, written)| {
+            asked == frame && (written == u64::MAX || frame.wrapping_sub(written) > keep)
+        })
+    };
+    let (skipped, kept): (Vec<_>, Vec<_>) =
+        pieces.iter().partition(|&&(first, last)| (first / QUIET_BLOCK..=(last - 1) / QUIET_BLOCK).all(quiet));
+    QUIET_STATS[0].fetch_add(skipped.len() as u64, Relaxed);
+    QUIET_STATS[1].fetch_add(kept.len() as u64, Relaxed);
+    *pieces = kept;
+    skipped
+}
+
+/// Notes what an asking of `frame` covered (`asked`, page ranges) and found
+/// written, for [`quiet_skip`].
+fn quiet_note(asked: &[(usize, usize)], written: &[(usize, u16)], frame: u64) {
+    if quiet_frames() == 0 {
+        return;
+    }
+    let mut held = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    let blocks = held.get_or_insert_with(Default::default);
+    for &(first, last) in asked {
+        // Blocks wholly inside the asking.
+        for b in first.div_ceil(QUIET_BLOCK)..last / QUIET_BLOCK {
+            blocks.entry(b).or_insert((u64::MAX, u64::MAX)).0 = frame;
+        }
+    }
+    for &(page, _) in written {
+        blocks.entry(page / QUIET_BLOCK).or_insert((u64::MAX, u64::MAX)).1 = frame;
+    }
+}
+
+/// [`QUIET_STATS`], taken: ranges answered for being quiet, ranges asked.
+pub(crate) fn quiet_stats() -> [u64; 2] {
+    [0, 1].map(|i| QUIET_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Renderer port #7: notes `written` (pages and their parts) as found by an

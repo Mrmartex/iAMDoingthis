@@ -192,11 +192,47 @@ fn sync_aside() -> bool {
 /// leaves it those written since.
 #[cfg(windows)]
 fn sync_early() -> Option<std::time::Duration> {
+    // With `VICTORY_AB=..,VICTORY_HEAP_SYNC_SOON`: a round of its own every
+    // millisecond while it is on (the submitting thread waited 5.2 ms a frame
+    // at the end for the round it asked for, run m_desc).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_HEAP_SYNC_SOON") == Some(true) {
+        return Some(std::time::Duration::from_millis(1));
+    }
+    // With `VICTORY_AB=..,VICTORY_HEAP_SYNC_NOEARLY`: no round of its own while
+    // on (a round asked for while one of those ran waited for it first).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_HEAP_SYNC_NOEARLY") == Some(true) {
+        return None;
+    }
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
         let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64);
         (ms > 0).then(|| std::time::Duration::from_millis(ms))
     })
+}
+
+/// The heap-sync thread's priority (`VICTORY_HEAP_SYNC_HIGH=1`: highest; or
+/// with `VICTORY_AB=..,VICTORY_HEAP_SYNC_HIGH` while on; normal otherwise).
+/// Submissions waited ~5 ms a frame for its rounds on a six-core PC whose
+/// cores ran the title's threads and ours.
+#[cfg(windows)]
+fn raise_heap_sync() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[allow(unused_mut)]
+    let mut high = *ENV.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_HIGH").is_some_and(|v| v == "1"));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SYNC_HIGH") {
+        high = on;
+    }
+    thread_local! {
+        static WAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    if WAS.replace(Some(high)) != Some(high) {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), if high { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL }) };
+    }
 }
 
 /// The thread's work: rounds asked for, rounds done.
@@ -207,6 +243,14 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::s
 /// when this returns.
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// No round asked for, none waited for.
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
@@ -247,6 +291,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
+                raise_heap_sync();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
@@ -359,6 +404,190 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// How many parts the heap's asking is cut into, asked at once on the
+/// threads kept for the records (`VICTORY_HEAP_ASK_SPLIT=<n>`, 1 to 16; 1, the
+/// default, as before; with `VICTORY_AB=..,VICTORY_HEAP_ASK_SPLIT`: 4 while
+/// on). A round of the heaps' records spent 5-6 ms of its 11 in one asking of
+/// the whole heap, and submissions waited 5.2-5.8 ms a frame for rounds
+/// (runs m_full, m_desc).
+#[cfg(windows)]
+fn ask_split() -> usize {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_ASK_SPLIT") {
+        return if on { 4 } else { 1 };
+    }
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_ASK_SPLIT").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 16)
+    })
+}
+
+/// `written.take(start, end)` in [`ask_split`] parts cut at journal pages,
+/// asked at once; the ranges in order.
+#[cfg(windows)]
+fn take_split(written: &crate::watch::Tracked, start: usize, end: usize) -> Vec<(usize, usize)> {
+    if heap_hot() {
+        return take_hot(written, start, end);
+    }
+    let parts = ask_split();
+    let page = crate::watch::PAGE;
+    let pages = end.saturating_sub(start).div_ceil(page);
+    if parts < 2 || pages < parts * 4 {
+        return written.take(start, end);
+    }
+    let per = pages.div_ceil(parts);
+    // Cuts on journal pages (the heap's start is one too): no page is taken in part.
+    let base = start & !(page - 1);
+    let cut = |k: usize| (base + k * per * page).clamp(start, end);
+    let found: Vec<std::sync::Mutex<Vec<(usize, usize)>>> = (0..parts).map(|_| Default::default()).collect();
+    crate::land::each_view(true, parts, &|k| {
+        let (from, to) = (cut(k), cut(k + 1));
+        if from < to {
+            *found[k].lock().unwrap_or_else(|e| e.into_inner()) = written.take(from, to);
+        }
+    });
+    found.into_iter().flat_map(|f| f.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
+/// Whether the heap's asking, after the first round of a frame, covers only
+/// the blocks written lately and those next to them (`VICTORY_HEAP_HOT=1`;
+/// off by default; A/B-able by that name).
+///
+/// A round asked the kernel about the whole heap (174 MB, its frame
+/// allocator): 0.9 ms a round of its ~1.6, 7 rounds a frame, while the
+/// title wrote ~21 MB of it a frame, moving on through it as a ring. The
+/// first round of each frame still asks about all of it; the others about
+/// the 1 MiB blocks found written in the last [`HOT_FRAMES`] frames, the
+/// [`HOT_AHEAD`] blocks beside each (where the ring goes on) and the ends
+/// (where it wraps). A write elsewhere is found by the next frame's first
+/// round: [`HOT_STATS`] counts such pages ("late"), which a frame later
+/// shows a slot's old view.
+#[cfg(windows)]
+fn heap_hot() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_HOT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_HOT").is_some_and(|v| v == "1"))
+}
+
+/// Frames a block counts as written lately.
+const HOT_FRAMES: u64 = 4;
+/// Blocks on each side of a hot one asked about too.
+const HOT_AHEAD: usize = 3;
+/// The blocks of [`heap_hot`].
+const HOT_BLOCK: usize = 1 << 20;
+
+/// Of a heap (by its start): the frame of its last whole asking, the last
+/// frame each block was found written in, and which blocks the last partial
+/// asking covered.
+#[cfg(windows)]
+struct Hot {
+    whole: u64,
+    written: Vec<u64>,
+    covered: Vec<bool>,
+}
+
+#[cfg(windows)]
+static HOT: std::sync::Mutex<Vec<(usize, Hot)>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: whole askings, partial askings, MB asked about in
+/// partial askings, pages found "late" by a whole asking (written in a block
+/// the partial askings of that frame left out).
+#[cfg(windows)]
+pub(crate) static HOT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`take_split`] with [`heap_hot`].
+#[cfg(windows)]
+fn take_hot(written: &crate::watch::Tracked, start: usize, end: usize) -> Vec<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let blocks = end.saturating_sub(start).div_ceil(HOT_BLOCK).max(1);
+    let mut all = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match all.iter().position(|(s, _)| *s == start) {
+        Some(at) => at,
+        None => {
+            all.push((start, Hot { whole: u64::MAX, written: vec![u64::MAX; blocks], covered: vec![true; blocks] }));
+            all.len() - 1
+        }
+    };
+    let hot = &mut all[at].1;
+    hot.written.resize(blocks, u64::MAX);
+    hot.covered.resize(blocks, true);
+    let block_of = |address: usize| ((address.saturating_sub(start)) / HOT_BLOCK).min(blocks - 1);
+    let note = |hot: &mut Hot, taken: &[(usize, usize)]| {
+        for &(a, b) in taken {
+            for k in block_of(a)..=block_of(b.saturating_sub(1).max(a)) {
+                hot.written[k] = frame;
+            }
+        }
+    };
+    if hot.whole != frame {
+        // The frame's first round: all of it.
+        let taken = written.take(start, end);
+        let late: u64 = taken
+            .iter()
+            .filter(|&&(a, _)| !hot.covered[block_of(a)])
+            .map(|&(a, b)| (b - a).div_ceil(crate::watch::PAGE) as u64)
+            .sum();
+        let wholes = HOT_STATS[0].fetch_add(1, Relaxed) + 1;
+        HOT_STATS[3].fetch_add(late, Relaxed);
+        if wholes.is_multiple_of(300) {
+            let partials = HOT_STATS[1].load(Relaxed).max(1);
+            tracing::info!(
+                "the heap's asking by hot blocks (VICTORY_HEAP_HOT) since the start: {wholes} whole askings, {} partial ones of {:.0} MB each, {} pages found late (written where a partial asking did not look)",
+                partials,
+                HOT_STATS[2].load(Relaxed) as f64 / partials as f64,
+                HOT_STATS[3].load(Relaxed)
+            );
+        }
+        note(hot, &taken);
+        hot.whole = frame;
+        hot.covered.iter_mut().for_each(|c| *c = true);
+        return taken;
+    }
+    // The blocks to ask about: written lately, those beside them, the ends.
+    let lately: Vec<bool> = hot.written.iter().map(|&w| w != u64::MAX && frame.wrapping_sub(w) <= HOT_FRAMES).collect();
+    let mut want = vec![false; blocks];
+    for (k, &l) in lately.iter().enumerate() {
+        if l {
+            for j in k.saturating_sub(HOT_AHEAD)..=(k + HOT_AHEAD).min(blocks - 1) {
+                want[j] = true;
+            }
+        }
+    }
+    for j in (0..HOT_AHEAD.min(blocks)).chain(blocks.saturating_sub(HOT_AHEAD)..blocks) {
+        want[j] = true;
+    }
+    // (A block left out once this frame stays out of `covered` until the next whole asking.)
+    for (c, &w) in hot.covered.iter_mut().zip(&want) {
+        *c &= w;
+    }
+    let mut taken = Vec::new();
+    let mut asked = 0usize;
+    let mut k = 0;
+    while k < blocks {
+        if !want[k] {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < blocks && want[k] {
+            k += 1;
+        }
+        let (from, to) = ((start + first * HOT_BLOCK).max(start), (start + k * HOT_BLOCK).min(end));
+        if from < to {
+            asked += to - from;
+            taken.extend(written.take(from, to));
+        }
+    }
+    HOT_STATS[1].fetch_add(1, Relaxed);
+    HOT_STATS[2].fetch_add((asked >> 20) as u64, Relaxed);
+    note(hot, &taken);
+    taken
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -404,13 +633,15 @@ pub(crate) fn sync_heaps() {
         let (pages_a_job, records_a_job) = sync_jobs();
         let phase = crate::timeline::span("the heaps' records: those that waited");
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+            host.batch_textures(|| {
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
-            }
+            });
         });
         phase.end();
         let of_tables = of_tables.into_inner();
@@ -447,7 +678,7 @@ pub(crate) fn sync_heaps() {
         } else {
             let began = std::time::Instant::now();
             let phase = crate::timeline::span("the heaps' records: asking");
-            let taken = written.take(start as usize, end as usize);
+            let taken = take_split(written, start as usize, end as usize);
             phase.end();
             spent[0] += since(began);
             for (range_from, range_end) in taken {
@@ -612,9 +843,11 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
-            }
+            host.batch_textures(|| {
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
         });
         phase.end();
         spent[2] += since(began);
@@ -1466,6 +1699,86 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// [`view_at`] without the table's lock where this thread knows the answer
+/// (`VICTORY_VIEW_CACHE=1`; off by default; A/B-able by that name). Every
+/// slot a draw reads through a table was looked up under [`VIEWS`]' shared
+/// lock, from the eight threads that translate lists at once: the lock's
+/// count bouncing between their cores (~3 % of their samples, run pr_diag2).
+///
+/// A table entry's view is the same as long as its generation is ([`forget`]
+/// changes it, and counts in [`FORGETS`], which the remembered answers
+/// carry); the shapes of placed views are only ever added to.
+fn view_cache() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_VIEW_CACHE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// [`forget`]s that let entries go, so far.
+static FORGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Entries a thread remembers.
+const VIEW_CACHE_SIZE: usize = 512;
+
+thread_local! {
+    /// Of [`view_cache`]: (entry, generation, [`FORGETS`] then, view), by entry.
+    static VIEWS_SEEN: std::cell::RefCell<Vec<(u32, u32, u64, View)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Of [`view_cache`]: the shapes this thread has seen, a prefix of [`Views::shapes`].
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn view_at_cached(i: u32, generation: u32) -> Option<View> {
+    use std::sync::atomic::Ordering::Acquire;
+    match generation >> KIND_SHIFT {
+        0 => {
+            let forgets = FORGETS.load(Acquire);
+            let at = i as usize % VIEW_CACHE_SIZE;
+            let known = VIEWS_SEEN.with_borrow(|seen| {
+                seen.get(at).filter(|e| (e.0, e.1, e.2) == (i, generation, forgets)).map(|e| e.3.clone())
+            });
+            if known.is_some() {
+                return known;
+            }
+            let view = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())?
+            };
+            VIEWS_SEEN.with_borrow_mut(|seen| {
+                if seen.is_empty() {
+                    seen.resize(VIEW_CACHE_SIZE, (u32::MAX, 0, 0, View::Constant(0, 0)));
+                }
+                seen[at] = (i, generation, forgets, view.clone());
+            });
+            Some(view)
+        }
+        CONSTANT => Some(constant_of(i, generation)),
+        PLACED => {
+            let payload = payload(i, generation);
+            let k = (payload >> PLACED_ADDRESS_BITS) as usize;
+            let shape = SHAPES_SEEN.with_borrow_mut(|seen| {
+                if k >= seen.len() {
+                    let views = views_read();
+                    let have = seen.len();
+                    seen.extend_from_slice(views.shapes.get(have..).unwrap_or_default());
+                }
+                seen.get(k).copied()
+            })?;
+            let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let (unordered, resource, rest) = shape;
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&rest[..10]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            desc[12..].copy_from_slice(&rest[10..]);
+            Some(View::Placed(unordered, resource, desc))
+        }
+        _ => None,
+    }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1487,6 +1800,8 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // (Under the lock: what threads remember of the entry is of before.)
+        FORGETS.fetch_add(1, std::sync::atomic::Ordering::Release);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1496,6 +1811,9 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    if view_cache() {
+        return view_at_cached(i, generation);
+    }
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();

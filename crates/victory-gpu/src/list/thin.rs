@@ -145,7 +145,8 @@ impl Front {
         };
         if schedule {
             held(&READY).push_back(recording.clone());
-            WORK.notify_one();
+            // (All: with `VICTORY_THIN_FEW` some of the threads take no work.)
+            WORK.notify_all();
         }
     }
 
@@ -304,6 +305,20 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// How many of the `threads` translate now: all, or with
+/// `VICTORY_AB=..,VICTORY_THIN_FEW` while it is on, `VICTORY_THIN_FEW_N` (4)
+/// of them: one run measures fewer threads against all (a six-core PC ran
+/// eight of them beside the title's own threads).
+fn active(threads: usize) -> usize {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_THIN_FEW") == Some(true) {
+        static N: OnceLock<usize> = OnceLock::new();
+        let n = *N.get_or_init(|| std::env::var("VICTORY_THIN_FEW_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize));
+        return n.clamp(1, threads);
+    }
+    threads
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
@@ -314,6 +329,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        if i >= active(threads) {
+                            ready = WORK.wait_timeout(ready, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                            continue;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),

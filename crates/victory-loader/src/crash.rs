@@ -664,6 +664,27 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
+    // `VICTORY_PROFILE_FP=1` (a build with frame pointers): the chain of saved
+    // frame pointers, every read inside the stack. `RtlVirtualUnwind` faulted
+    // on this PC's threads (reading a frame through a register that held no
+    // address), ending the run.
+    static FP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FP.get_or_init(|| std::env::var_os("VICTORY_PROFILE_FP").is_some_and(|v| v == "1")) {
+        let mut rbp = context.Rbp as usize;
+        while frames.len() < MAX_FRAMES && rbp >= low && rbp % 8 == 0 && rbp + 16 <= high {
+            // SAFETY: both words lie inside this thread's stack, checked above.
+            let (next, ret) = unsafe { ((rbp as *const usize).read(), ((rbp + 8) as *const u64).read()) };
+            if ret == 0 {
+                break;
+            }
+            frames.push(ret);
+            if next <= rbp {
+                break;
+            }
+            rbp = next;
+        }
+        return;
+    }
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
