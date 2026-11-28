@@ -71,13 +71,13 @@ pub(crate) fn probe_level() -> u8 {
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
 /// reserved, which the host refuses, and what a view shows changes when
-/// the title maps pages.
+/// the title maps pages ([`pool_in_place`] places it another way).
 ///
 /// What it assumes, for 2: nothing reads title memory that a submission
 /// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// for, that holds. With `VICTORY_LATE_WAIT`, shader writes through memory
+/// in place are now declared as in the air (`take_in_place` in host.rs).
+/// But 2 has not been run with late wait yet.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -182,6 +182,246 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// `VICTORY_POOL_IN_PLACE`: `1` makes the title's page pool (the sections
+/// `xmem` makes for physical pages) committed whole, and a title buffer or
+/// window of title memory that is one run of one such section a buffer
+/// placed in the section itself ([`pool_place_for`]); unset or anything
+/// else: off, everything as before.
+///
+/// Why the section and not a view of it: renderer port 1 and [`level`] open
+/// an address (`OpenExistingHeapFromAddress1`), which needs
+/// `ID3D12Device13` and is missing on some drivers (this PC's card), while
+/// `OpenExistingHeapFromFileMapping` takes a committed section on every
+/// driver, locks none of its pages and leaves the title's views free to be
+/// unmapped, mapped elsewhere or protected (the probe). So the 4 GiB and
+/// byte limits of renderer port 1 do not hold here, and view memory is what
+/// it is for. Scattered views (pages from all over the pool) keep a copy.
+///
+/// What it costs: the whole pool is charged to the host's commit when it is
+/// made (6.2 GB in one section, in the runs so far), not page by page as
+/// the title maps; a host short of commit refuses it and the title gets no
+/// pages.
+///
+/// What it assumes, as renderer port 1 does: the CPU steps of ours that
+/// read such memory at submission read what the title's CPU wrote.
+///
+/// With `VICTORY_LATE_WAIT` (on with the relay), what shaders may write
+/// through such a buffer is declared as for a copy, but nothing is copied
+/// back (`take_in_place` in host.rs): it counts as in the air until the
+/// card has run the submission, so a step of ours that reads it waits.
+/// Before that was done, nothing was placed here with late wait.
+///
+/// Not covered: another host copy of the same bytes (a smaller buffer
+/// inside a window that has a copy of its own) does not learn what the
+/// card wrote here. [`written_ahead`] counts the writes.
+pub fn pool_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch(std::env::var("VICTORY_POOL_IN_PLACE").ok().as_deref()))
+}
+
+/// `VICTORY_POOL_FINE=1` (with [`pool_in_place`]): a window of title memory
+/// whose 4 MiB cell is pages from all over the pool, and so not one run of a
+/// section, is placed run by run instead of copied whole. An ask with a
+/// length that lies in one run gets that run, cut to its cell, in place
+/// ([`fine_run`]). Only an ask that spans pages from different places still
+/// makes a copy of the window.
+///
+/// In session play59, 1,554 windows were turned down as scattered and kept
+/// copies (2.4 GB), against 76 placed (332 MB).
+///
+/// shortcut: an ask that spans runs makes a copy of the whole window, beside
+/// the runs in place in the same cell. A write the card makes through one
+/// is not seen through the other until the flight lands.
+pub(crate) fn pool_fine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    pool_in_place() && *ON.get_or_init(|| switch(std::env::var("VICTORY_POOL_FINE").ok().as_deref()))
+}
+
+/// Of `[address, end)`, if it is one run of a section: the whole run around
+/// it, cut to `[lo, hi)`.
+pub(crate) fn fine_run(address: u64, end: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    fine_run_in(&views().views, address, end, lo, hi)
+}
+
+fn fine_run_in(views: &BTreeMap<usize, (usize, usize, u64)>, address: u64, end: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let (start, bytes, ..) = stretch_in(views, address as usize, end.saturating_sub(address).max(1) as usize)?;
+    let from = (start as u64).max(lo);
+    let to = ((start + bytes) as u64).min(hi);
+    (from <= address && to >= end && to > from).then_some((from, to - from))
+}
+
+/// Since the start: runs placed by [`pool_fine`], and their bytes.
+static FINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A run of [`pool_fine`] placed (also counted with the pool's).
+pub(crate) fn fine_placed(bytes: u64) {
+    FINE[0].fetch_add(1, Ordering::Relaxed);
+    FINE[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The switch's value as [`pool_in_place`] reads it: `1` only.
+fn switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether the runtime lays the page pool out as it does for
+/// [`pool_in_place`] (`xmem`: sections committed whole, each of at most
+/// `VICTORY_POOL_CHUNK_MB`, 1 GiB): with `VICTORY_POOL_IN_PLACE=1`, and with
+/// `VICTORY_POOL_IN_PLACE=layout`, which places nothing (no heap is opened
+/// on a section, so none of the pool is held for the card).
+///
+/// Why: driving in play64 (`1`, on a fresh boot) ran at 17.9 fps median
+/// against 8.4 in play65b (unset): preparing 40 ms against 90, the write
+/// watch 2.9 ms against 17.4. Yet only 232 MB was placed, while the six
+/// sections opened as heaps held 6.2 GB of the card's budget in the PC's
+/// memory, and play64 ended in 1,937 failed buffer allocations and a reset.
+/// `layout` asks whether the layout alone gives the speed (one 6.1 GiB
+/// section's views are walked by Windows under its lock as the title
+/// remaps; nyalone's VICTORY_SECTION_MB, e1d66caa, saw the same).
+pub fn pool_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pool_in_place() || layout_switch(std::env::var("VICTORY_POOL_IN_PLACE").ok().as_deref()))
+}
+
+/// The switch's value as [`pool_layout`] reads it beside `1`: `layout`.
+fn layout_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("layout"))
+}
+
+/// A page pool section opened as a heap, by its handle; no heap if the host
+/// refused (asked once a section).
+struct PoolHeap {
+    section: usize,
+    heap: Option<ID3D12Heap>,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for PoolHeap {}
+
+/// Held while a section is opened, and by [`title_memory_section_gone`]
+/// before the runtime closes the handle: never opened after.
+static POOL_HEAPS: std::sync::Mutex<Vec<PoolHeap>> = std::sync::Mutex::new(Vec::new());
+
+/// Sections a pool heap was opened on, by our view of them ([`pool_heap`]):
+/// their view is never unmapped.
+static ON_VIEW: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: title buffers and windows placed in the page pool and
+/// their bytes; sections opened and their bytes; turned down because the
+/// memory is not one run of a committed section; refused by the host.
+static POOL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Title memory `[start, start + len)` in place in its page pool section,
+/// if [`pool_in_place`] and the memory is one run of a committed section;
+/// `None` leaves the caller to do what it did before.
+pub(crate) fn pool_place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if !pool_in_place() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    match pool_place(&host.device, start, len) {
+        Ok(placed) => {
+            counted(window, len);
+            let first = POOL[0].fetch_add(1, Ordering::Relaxed) == 0;
+            let bytes = POOL[1].fetch_add(len, Ordering::Relaxed) + len;
+            if first {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    "title's page pool in place (VICTORY_POOL_IN_PLACE=1): {} MB placed in a section opened as a host heap, {} MB of sections opened; \
+                     no copy, read and written by the card where the title has it",
+                    bytes >> 20,
+                    POOL[3].load(Ordering::Relaxed) >> 20
+                );
+            }
+            Some(placed)
+        }
+        Err(None) => {
+            POOL[4].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(Some(e)) => {
+            if POOL[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "page pool not placed in place: a copy instead");
+            }
+            None
+        }
+    }
+}
+
+/// [`pool_place_for`]'s work: the 64 KiB pages around `[start, start +
+/// len)`, one run of one committed section, as a buffer at their offset in
+/// that section's heap (opened at the first such ask). `Err` with nothing
+/// if the memory is not such a run (nothing asked of the host), with the
+/// host's error if it refused.
+pub(crate) fn pool_place(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let at = start & !(K64 as u64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let (section, offset, bytes) = {
+        let v = views();
+        let Cover::Run(section, offset) = cover_in(&v.views, at as usize, (end - at) as usize) else {
+            return Err(None);
+        };
+        let Some(&(_, bytes, true)) = v.sections.iter().find(|s| s.0 == section) else {
+            return Err(None);
+        };
+        (section, offset, bytes)
+    };
+    if !offset.is_multiple_of(K64 as u64) || offset + (end - at) > bytes {
+        return Err(None);
+    }
+    let heap = pool_heap(device, section)?;
+    let buffer = place(device, &heap, offset, end - at).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed { buffer, heap, gpu, bias: start - at })
+}
+
+/// The heap of a committed page pool section, opened once and kept until
+/// the runtime lets go of the section.
+fn pool_heap(device: &ID3D12Device, section: usize) -> Result<ID3D12Heap, Option<windows::core::Error>> {
+    let mut heaps = POOL_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = heaps.iter().find(|h| h.section == section) {
+        return known.heap.clone().ok_or(None);
+    }
+    // Still the runtime's (its handle open): `title_memory_section_gone`
+    // takes it off under the lock held here.
+    //
+    // Opened on our own view of the whole section, by its address, not on
+    // the section's handle. A heap opened with
+    // `OpenExistingHeapFromFileMapping` keeps the section's commit after the
+    // process has ended, even with every heap and handle let go first (the
+    // driver of an RX 9060 XT, 2026-11-27: some 28 GB of the PC's commit
+    // owned by no process after four sessions, the written pages stuck in
+    // RAM as compressed memory until a restart; `pool_section_leak_probe`:
+    // +1.00 GB a run by handle, +0.00 by address). Both ways keep all of the
+    // section in RAM while the heap is open.
+    let base = {
+        let mut v = views_mut();
+        let Some(&(_, bytes, true)) = v.sections.iter().find(|s| s.0 == section) else {
+            return Err(None);
+        };
+        match whole_view(&mut v, section) {
+            Some(base) if base != 0 => {
+                // The view stays while a heap may stand on it
+                // (`title_memory_section_gone`).
+                ON_VIEW.lock().unwrap_or_else(|e| e.into_inner()).push(section);
+                (base, bytes)
+            }
+            _ => return Err(None),
+        }
+    };
+    let (base, bytes) = base;
+    let opened = open(device, From::Region(base));
+    heaps.push(PoolHeap { section, heap: opened.as_ref().ok().cloned() });
+    let heap = opened.map_err(Some)?;
+    POOL[2].fetch_add(1, Ordering::Relaxed);
+    POOL[3].fetch_add(bytes, Ordering::Relaxed);
+    tracing::info!(section = format_args!("{section:#x}"), bytes, "a section of the title's page pool opened as a host heap");
+    Ok(heap)
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
@@ -198,7 +438,22 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
-/// The line of what is in place, every ten seconds while [`level`] is on.
+/// Shader writes through title memory in place, declared in submissions
+/// sent ahead ([`crate::host::late`]) since the last line: ranges, bytes.
+static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A submission sent ahead may write `ranges` (address, end) of title
+/// memory in place: counted for the line.
+pub(crate) fn written_ahead(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    WRITTEN[0].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    WRITTEN[1].fetch_add(ranges.iter().map(|&(from, to)| to.saturating_sub(from) as u64).sum(), Ordering::Relaxed);
+}
+
+/// The line of what is in place, every ten seconds while [`level`] or
+/// [`pool_in_place`] is on.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -219,6 +474,34 @@ fn say() {
         s[6],
         s[7]
     );
+    if crate::host::late() {
+        let [ranges, bytes] = [0, 1].map(|i| WRITTEN[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "title memory in place written by shaders in submissions sent ahead, last ten seconds: {ranges} ranges, {} MB declared; \
+             kept in the air until their flight has run (our reads of them wait), none copied back",
+            bytes >> 20
+        );
+    }
+    if pool_in_place() {
+        let p: Vec<u64> = POOL.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "title memory in place, page pool (VICTORY_POOL_IN_PLACE=1, counted in the line above): since the start {} title buffers and windows placed ({} MB) \
+             in {} sections opened as heaps ({} MB); turned down: {} not one run of a committed section (a copy), {} refused by the host",
+            p[0],
+            p[1] >> 20,
+            p[2],
+            p[3] >> 20,
+            p[4],
+            p[5]
+        );
+        if pool_fine() {
+            tracing::info!(
+                "title memory in place, page pool run by run (VICTORY_POOL_FINE=1, counted in the lines above): since the start {} runs of scattered windows placed ({} MB)",
+                FINE[0].load(Ordering::Relaxed),
+                FINE[1].load(Ordering::Relaxed) >> 20
+            );
+        }
+    }
 }
 
 /// What a heap is opened on.
@@ -311,6 +594,11 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    // A handle's number given out again: a heap opened on it was of the
+    // section that had it before.
+    POOL_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.section != section);
+    // (A view a heap stood on stays mapped, forgotten below.)
+    ON_VIEW.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -320,8 +608,26 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, and [`beside`]'s view goes, and its heap
+/// ([`pool_heap`]: buffers placed in it hold it until they are let go).
 pub fn title_memory_section_gone(section: usize) {
+    {
+        let mut heaps = POOL_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        heaps.retain(|h| h.section != section);
+        // With the page pool in place, the handle is never opened again:
+        // the runtime closes it after this.
+        if pool_in_place() {
+            views_mut().sections.retain(|s| s.0 != section);
+        }
+    }
+    // A pool heap was opened on our view of it ([`pool_heap`]): buffers
+    // placed in it may still be bound, so the view stays mapped (and the
+    // section with it) until the process ends. The runtime lets go of a
+    // pool section seldom, if ever.
+    if ON_VIEW.lock().unwrap_or_else(|e| e.into_inner()).contains(&section) {
+        views_mut().whole.retain(|w| w.0 != section);
+        return;
+    }
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -592,21 +898,25 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
-            base
-        }
-    };
+    let base = whole_view(&mut v, section)?;
     (base != 0).then(|| base + offset as usize)
+}
+
+/// Our own view of the whole of `section` (0: the host gave none), made at
+/// the first ask and kept; `None` if the runtime made no such section.
+fn whole_view(v: &mut Views, section: usize) -> Option<usize> {
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return Some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made; it is still the
+    // runtime's (its handle open), as the caller found it in `sections`.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    Some(base)
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
@@ -1263,7 +1573,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || pool_in_place() {
         say();
     }
     if probe_level() == 0 {
@@ -1312,6 +1622,90 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The page pool's memory after the process ends (2026-11-27: some 28 GB
+    /// of commit owned by no process after four sessions with
+    /// `VICTORY_POOL_IN_PLACE=1`). A committed section of 1 GiB, written
+    /// whole, opened as a heap on the card with a buffer in it, as
+    /// [`pool_place`] does; then the process ends. `LEAK_MODE`: `none`, no
+    /// heap; `keep`, the heap still open at the end (as the game ends);
+    /// `release`, everything let go in order first. Run alone, on the card,
+    /// and compare the PC's commit before and after the process:
+    /// `cargo test -p victory-gpu --lib pool_section_leak_probe -- --ignored`.
+    #[test]
+    #[ignore = "a probe on the card; read the PC's commit around it"]
+    fn pool_section_leak_probe() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows_sys::Win32::System::Memory as mem;
+        const SIZE: usize = 1 << 30;
+        let mode = std::env::var("LEAK_MODE").unwrap_or_else(|_| "keep".to_owned());
+        // SAFETY: plain device creation, and a section and view of our own.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter = (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .find(|a| a.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0))
+                .expect("a card");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(
+                invalid,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                (SIZE >> 32) as u32,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!handle.is_null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
+            assert!(!view.Value.is_null());
+            // `LEAK_TOUCH=0`: only the first 1 MiB written, as a pool the
+            // title has not filled.
+            let touched = if std::env::var("LEAK_TOUCH").is_ok_and(|v| v == "0") { 1 << 20 } else { SIZE };
+            std::ptr::write_bytes(view.Value.cast::<u8>(), 0x5a, touched);
+            let avail = || {
+                let mut s = windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX {
+                    dwLength: size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32,
+                    ..std::mem::zeroed()
+                };
+                windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut s);
+                s.ullAvailPhys as f64 / (1u64 << 30) as f64
+            };
+            let before = avail();
+            let heap = match mode.as_str() {
+                "none" => None,
+                // Opened on the view's address instead of the section's handle.
+                "address" => Some(
+                    device
+                        .cast::<ID3D12Device3>()
+                        .unwrap()
+                        .OpenExistingHeapFromAddress::<ID3D12Heap>(view.Value)
+                        .unwrap(),
+                ),
+                _ => Some(open(&device, From::Section(handle as usize)).unwrap()),
+            };
+            let placed = heap.as_ref().map(|h| place(&device, h, 0, 1 << 20).unwrap());
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eprintln!(
+                "pool_section_leak_probe: mode {mode}, {} MiB of 1 GiB written, heap {}, RAM available {before:.2} -> {:.2} GB with the heap open",
+                touched >> 20,
+                heap.is_some(),
+                avail()
+            );
+            if mode == "release" {
+                drop(placed);
+                drop(heap);
+                mem::UnmapViewOfFile(view);
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                drop(device);
+            } else {
+                std::mem::forget((placed, heap, device));
+            }
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
@@ -1385,6 +1779,28 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
     }
 
+    /// Run by run (`VICTORY_POOL_FINE`): an ask in one run gets the run cut
+    /// to its cell; an ask over pages from two places, or a gap, gets none.
+    #[test]
+    fn a_fine_run_is_the_asks_run_cut_to_its_cell() {
+        let mut views = BTreeMap::new();
+        let cell = 0x7_2000_0000usize;
+        // The cell's pages: 0..3 one run, 3 from elsewhere, 4..7 one run
+        // that goes on past the cell's end at 6, then a gap.
+        views.insert(cell, (3 * K64, 9, 10 * K64 as u64));
+        views.insert(cell + 3 * K64, (K64, 9, 50 * K64 as u64));
+        views.insert(cell + 4 * K64, (3 * K64, 9, 60 * K64 as u64));
+        let (lo, hi) = (cell as u64, (cell + 6 * K64) as u64);
+        let k = K64 as u64;
+        assert_eq!(fine_run_in(&views, lo + 100, lo + 200, lo, hi), Some((lo, 3 * k)));
+        assert_eq!(fine_run_in(&views, lo + 2 * k, lo + 3 * k, lo, hi), Some((lo, 3 * k)));
+        assert_eq!(fine_run_in(&views, lo + 3 * k + 8, lo + 3 * k + 16, lo, hi), Some((lo + 3 * k, k)));
+        assert_eq!(fine_run_in(&views, lo + 4 * k, lo + 5 * k, lo, hi), Some((lo + 4 * k, 2 * k)), "cut to the cell");
+        assert_eq!(fine_run_in(&views, lo + 2 * k, lo + 4 * k, lo, hi), None, "over two places");
+        assert_eq!(fine_run_in(&views, lo + 5 * k, lo + 7 * k, lo, hi), None, "past the cell");
+        assert_eq!(fine_run_in(&views, lo + 8 * k, lo + 9 * k, lo, hi), None, "no view");
+    }
+
     /// What the runtime forgets when memory is mapped anew.
     #[test]
     fn remapped_memory_forgets_its_views() {
@@ -1435,6 +1851,98 @@ pub(crate) mod tests {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             device
+        }
+    }
+
+    /// `VICTORY_POOL_IN_PLACE` is on with `1` only.
+    #[test]
+    fn the_page_pool_switch_takes_1_only() {
+        assert!(switch(Some("1")));
+        assert!(switch(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("2"), Some("true"), Some("yes"), Some("layout")] {
+            assert!(!switch(off), "{off:?}");
+        }
+        assert!(layout_switch(Some("layout")) && layout_switch(Some(" Layout ")));
+        for off in [None, Some(""), Some("0"), Some("1"), Some("lay")] {
+            assert!(!layout_switch(off), "{off:?}");
+        }
+    }
+
+    /// The page pool in place: views of a committed section, mapped as
+    /// `xmem` maps physical pages (two that continue each other in the
+    /// section, one from further on), with no `ID3D12Device13` asked for. A
+    /// range over the two is placed at its offset in the section's heap and
+    /// the card reads the bytes the title's views show and its writes show
+    /// in them; a range over the third too, in the same heap; a range over
+    /// the second and third (scattered) is turned down. The heap goes when
+    /// the section does.
+    #[test]
+    fn warp_the_page_pool_is_placed_in_its_committed_section() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        const K: usize = 64 << 10;
+        // SAFETY (the whole test): the section, placeholder and views made
+        // here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                8 * K as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            title_memory_section(section as usize, 8 * K as u64, true);
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 7 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+                .cast::<u8>();
+            assert!(!hole.is_null());
+            // (address page, section page, pages): pages 0..3 and 3..5 of
+            // the section in turn, then 6..8 right after them.
+            let layout = [(0usize, 0usize, 3usize), (3, 3, 2), (5, 6, 2)];
+            mem::VirtualFree(hole.cast(), 3 * K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            mem::VirtualFree(hole.add(3 * K).cast(), 2 * K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            let mut views = Vec::new();
+            for (page, from, n) in layout {
+                let view = mem::MapViewOfFile3(section, process, hole.add(page * K).cast(), (from * K) as u64, n * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                title_memory_view(view.Value as usize, n * K, section as usize, (from * K) as u64);
+                views.push(view);
+            }
+            let base = hole as u64;
+            let mut rig = Rig::new(&device).unwrap();
+            // Over the first two views: the section's pages 1..5.
+            let (start, len) = (base + K as u64 + 0x40, 3 * K as u64);
+            let placed = pool_place(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x40);
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 7 + 3) as u8;
+            }
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "the card reads the title's bytes, across both views");
+            rig.store(&placed.buffer, placed.bias + 2 * K as u64, &[0x5a; 256]).unwrap();
+            assert!(std::slice::from_raw_parts((start + 2 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
+            // Over the second and third: pages from two places.
+            assert!(matches!(pool_place(&device, base + 4 * K as u64, 2 * K as u64), Err(None)), "scattered pages keep a copy");
+            // Inside the third: the section's page 6 on, in the same heap.
+            let second = pool_place(&device, base + 5 * K as u64 + 0x10, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(second.heap.as_raw(), placed.heap.as_raw(), "one heap a section");
+            rig.store(&second.buffer, second.bias, &[0xa5; 16]).unwrap();
+            assert!(std::slice::from_raw_parts(hole.add(5 * K + 0x10), 16).iter().all(|&b| b == 0xa5), "at the section's offset");
+            // The heap goes with the section; the title's views may change
+            // under the buffers.
+            title_memory_section_gone(section as usize);
+            assert!(!POOL_HEAPS.lock().unwrap().iter().any(|h| h.section == section as usize), "the heap is let go with the section");
+            for view in views {
+                assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
+            }
+            views_gone(base as usize, 7 * K);
+            drop((placed, second));
+            for (page, _, _) in layout {
+                mem::VirtualFree(hole.add(page * K).cast(), 0, mem::MEM_RELEASE);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
 

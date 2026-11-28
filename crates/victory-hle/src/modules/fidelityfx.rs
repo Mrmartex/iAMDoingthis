@@ -298,6 +298,28 @@ fn is_fsr_4_1_2(name: &str) -> bool {
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// A version name's leading numbers ("3.1.4 ..." -> [3, 1, 4]).
+fn version_key(name: &str) -> Vec<u32> {
+    name.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// `VICTORY_HOST_FFX_VERSION=3.1`: the first upscaler whose version starts
+/// so (FSR 3.1 is native on RDNA 3; FSR 4 there cost about 3 fps).
+fn wanted_version() -> Option<String> {
+    std::env::var("VICTORY_HOST_FFX_VERSION").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// Whether an upscaler older than FSR 4.1.2 may serve the title
+/// (`VICTORY_HOST_FFX=1`: the title's FSR 4 on a card without it).
+fn allow_older() -> bool {
+    std::env::var_os("VICTORY_HOST_FFX").is_some_and(|v| v == "1")
+}
+
 /// The SDK supplies the version id to put in the context creation chain.
 fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
     let mut count = 0u64;
@@ -337,16 +359,25 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1_2(&name) {
+            if is_fsr_4_1_2(&name) && wanted_version().is_none() {
                 return Ok((id, name));
             }
-            available.push(name);
+            if wanted_version().is_some_and(|w| name.starts_with(w.as_str())) {
+                return Ok((id, name));
+            }
+            available.push((id, name));
         }
     }
-    Err(format!(
-        "no FSR 4.1.2 provider for this adapter (available: {})",
-        available.join(", ")
-    ))
+    // No FSR 4.1.2 for this card (it needs RDNA 4): the newest the SDK
+    // offers, FSR 3.1 on RDNA 3 (`VICTORY_HOST_FFX`).
+    let newest = available.iter().max_by(|a, b| version_key(&a.1).cmp(&version_key(&b.1))).cloned();
+    match newest {
+        Some((id, name)) if allow_older() => Ok((id, name)),
+        _ => Err(format!(
+            "no FSR 4.1.2 provider for this adapter (available: {})",
+            available.iter().map(|a| a.1.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -440,9 +471,10 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
+    // (With `VICTORY_HOST_FFX`: the provider chosen at load, whichever it is.)
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1_2)
+        || !(name.as_deref().is_some_and(is_fsr_4_1_2) || allow_older())
     {
         tracing::warn!(
             query_code,

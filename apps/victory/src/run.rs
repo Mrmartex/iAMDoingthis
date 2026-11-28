@@ -84,6 +84,19 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // `VICTORY_HOST_FFX=1`: the title's FidelityFX calls answered by the
+        // PC SDK at the title's own sizes (FSR 3.1 where the card has no
+        // FSR 4: the console's FSR 4 translated was blocky and smeared).
+        if std::env::var_os("VICTORY_HOST_FFX").is_some_and(|v| v == "1") {
+            match cfg.fidelityfx_dir.as_deref() {
+                Some(dir) => {
+                    if let Err(e) = victory_hle::modules::fidelityfx::use_host_dir(dir) {
+                        eprintln!("VICTORY_HOST_FFX: the PC FidelityFX in {} was not taken: {e}", dir.display());
+                    }
+                }
+                None => eprintln!("VICTORY_HOST_FFX needs VICTORY_FIDELITYFX_DIR"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

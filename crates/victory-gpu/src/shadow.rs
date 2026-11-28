@@ -3372,11 +3372,18 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
+        // compare, nothing to copy back. With submissions sent ahead
+        // (`crate::host::late`), the range is still declared, so that it
+        // counts as in the air until the card has run the list (see
+        // `take_in_place` in host.rs). Waited for, nothing is in the air.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            if crate::host::late() {
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -4862,6 +4869,21 @@ impl Shadow {
         shadow
     }
 
+    /// Title memory `[start, start + len)` as if in place ([`Shadow::placed`]),
+    /// with no heap or buffer behind it. Never let go.
+    pub(crate) fn unbacked_in_place(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: interface pointers nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let heap = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) };
+        let mut shadow = Shadow::new(none(), start as *mut u8, 0, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = true;
+        shadow.place = Some((heap, 0));
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
@@ -5450,6 +5472,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // The page pool in place (`VICTORY_POOL_IN_PLACE=1`): one run of a
+        // section, placed in the section. Not the big ones either: they keep
+        // their copy in the card's memory, where the card reads them fast.
+        if !big && let Some(placed) = crate::inplace::pool_place_for(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -5584,6 +5613,15 @@ fn tail_of(address: u64, end: u64) -> (u64, u64) {
     let (cell, len) = window_of(address, end, WINDOW);
     let start = address & !(TAIL_STEP - 1);
     (start, cell + len - start)
+}
+
+/// A window in place that begins in `cell` at or below `address` and holds
+/// all of `[address, end)`: the nearest such.
+fn placed_holder(map: &BTreeMap<(u64, u64), Arc<Shadow>>, cell: u64, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    map.range((cell, 0)..=(address, u64::MAX))
+        .rev()
+        .find(|((start, bytes), shadow)| start + bytes >= end && shadow.in_place())
+        .map(|(_, shadow)| shadow.clone())
 }
 
 /// Of `windows` (start, bytes), the one an ask of `[address, end)` that
@@ -5741,6 +5779,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // The page pool in place, run by run (`VICTORY_POOL_FINE=1`): an ask with
+    // a length takes a window in place in its cell that holds it, first.
+    let fine_pool = !unsized_ask && crate::inplace::pool_fine();
+    if fine_pool {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = placed_holder(&map, cell, address, end) {
+            note(&shadow);
+            return Some(shadow);
+        }
+    }
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -5750,6 +5798,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if fine_pool && let Some(shadow) = placed_holder(&map, cell, address, end) {
+        note(&shadow);
+        return Some(shadow);
+    }
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5768,10 +5820,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| crate::inplace::pool_place_for(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    // The window's memory is pages from all over the pool, but the ask lies
+    // in one run of a section: that run, cut to the cell, in place, and no
+    // copy of the window. A later ask the run does not hold makes its own.
+    if fine_pool
+        && let Some((at, bytes)) = crate::inplace::fine_run(address, end, cell, cell + WINDOW)
+        && let Some(placed) = crate::inplace::pool_place_for(at, bytes, true)
+    {
+        crate::inplace::fine_placed(bytes);
+        let shadow = Arc::new(Shadow::placed(placed, at, bytes, true));
+        note(&shadow);
+        map.insert((at, bytes), shadow.clone());
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
