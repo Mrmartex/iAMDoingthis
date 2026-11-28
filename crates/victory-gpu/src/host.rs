@@ -5768,6 +5768,9 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // The pages the title had the GPU map before this, mapped
+        // (`VICTORY_MAP_ASYNC=1`): its uploads read them.
+        crate::queue::aside::settled();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8916,6 +8919,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    // Placed textures under it told again, the bytes being there now (see
+    // `watch::notice_after_write`).
+    if title_dst && crate::watch::notice_after_write() {
+        crate::descriptor::host::remapped(dst as usize, len);
+    }
     if whole {
         return;
     }

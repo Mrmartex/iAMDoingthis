@@ -1238,6 +1238,10 @@ extern "system" fn copy_page_mappings(
         }
     }
     if let Some(many) = many {
+        if aside::on() {
+            aside::put(many, gathered);
+            return S_OK;
+        }
         ok &= many(&gathered);
     }
     if !ok {
@@ -1245,6 +1249,115 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Page-mapping copies done by a thread of ours (`VICTORY_MAP_ASYNC=1`; off
+/// unless set), as the console's queue does them, instead of inside the
+/// title's call.
+///
+/// Why: walking, the title's thread that submits them spent ~7 ms of every
+/// frame, between the present and its first list call, in the unmap and map
+/// calls of ~80 pages (profile prof-walk2, 2026-11-28: 87 % of that phase),
+/// and nothing of the frame went on meanwhile.
+///
+/// What has to see them done waits for them ([`settled`]): every host
+/// submission before it is prepared (its uploads read the pages), and every
+/// mapping call of the title's own (which may change the pool pages the
+/// copies map from). They run one batch after the other, in the title's
+/// order; a read of title memory in place meets no gap inside a batch (the
+/// mapper holds `title_memory_remapping`).
+pub(crate) mod aside {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    use crate::resource::ManyPageMapper;
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_ASYNC").is_some_and(|v| v == "1"))
+    }
+
+    struct Line {
+        batches: VecDeque<(ManyPageMapper, Vec<(u64, u64, u64)>)>,
+        /// A batch is being mapped.
+        busy: bool,
+    }
+
+    static LINE: Mutex<Line> = Mutex::new(Line { batches: VecDeque::new(), busy: false });
+    static MORE: Condvar = Condvar::new();
+    static DONE: Condvar = Condvar::new();
+
+    fn held() -> std::sync::MutexGuard<'static, Line> {
+        LINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues a batch for the thread.
+    pub(crate) fn put(map: ManyPageMapper, ranges: Vec<(u64, u64, u64)>) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("victory-mapping".into()).spawn(serve);
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "no thread for page-mapping copies");
+            } else {
+                tracing::info!("page-mapping copies are done by a thread of ours (VICTORY_MAP_ASYNC=1)");
+            }
+        });
+        held().batches.push_back((map, ranges));
+        MORE.notify_one();
+    }
+
+    fn serve() {
+        loop {
+            let (map, ranges) = {
+                let mut line = held();
+                loop {
+                    if let Some(next) = line.batches.pop_front() {
+                        line.busy = true;
+                        break next;
+                    }
+                    line = MORE.wait(line).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if !map(&ranges) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a page mapping failed (on the mapping thread)"));
+            }
+            let mut line = held();
+            line.busy = false;
+            if line.batches.is_empty() {
+                DONE.notify_all();
+            }
+            drop(line);
+            static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 1999 {
+                tracing::info!(
+                    waited_ms = WAITED.swap(0, std::sync::atomic::Ordering::Relaxed) / 1000,
+                    "page-mapping copies on our thread (VICTORY_MAP_ASYNC=1): 2000 batches mapped; time others waited for them"
+                );
+            }
+        }
+    }
+
+    /// Waits until every batch queued so far is mapped. At once when the
+    /// switch is off or nothing is queued.
+    pub fn settled() {
+        if !on() {
+            return;
+        }
+        let mut line = held();
+        if line.batches.is_empty() && !line.busy {
+            return;
+        }
+        let waited = std::time::Instant::now();
+        while !line.batches.is_empty() || line.busy {
+            line = DONE.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(line);
+        WAITED.fetch_add(waited.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Microseconds spent in [`settled`] waiting, since the start.
+    pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

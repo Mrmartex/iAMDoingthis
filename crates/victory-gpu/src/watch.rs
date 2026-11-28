@@ -3364,11 +3364,28 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        {
+            let mut g = guards();
+            if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+                g.kernel.swap_remove(i);
+            }
+        }
+        // Told again now that the bytes are there: the notice given before
+        // the write may have been taken by a texture pass that read the old
+        // bytes and held the texture for current (from Vice-Tay fbfdd3e; a
+        // streamed texture then showed old contents, flickering).
+        if notice_after_write() {
+            crate::descriptor::host::remapped(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         }
     }
+}
+
+/// Whether writes of ours and the kernel's into title memory tell the
+/// placed textures under them again once the bytes are there
+/// (`VICTORY_NOTICE_AFTER=0`: only before, as it was).
+pub(crate) fn notice_after_write() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTICE_AFTER").is_none_or(|v| v != "0"))
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do

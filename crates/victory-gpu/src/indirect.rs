@@ -61,7 +61,10 @@ RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -305,8 +308,31 @@ fn rest() -> u32 {
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
+/// Each host list's budget as a power of two (`VICTORY_INDIRECT_BUDGET_SHIFT`,
+/// 20 to 30; 27 unless set). The title draws vegetation and props with
+/// thousands of instanced indirect records a list: at 2^27 the clamps ran
+/// valid records empty in play, and which ones changed from frame to frame
+/// (the groups race for the budget), so objects blinked in and out. 2^30 is
+/// still a hang guard. From KLBF Lab 0873f22 (`KLBF_TREE_FIX`), itself from
+/// trustno1-coder/VIctory-NVIDIA 96fc904 (exotiquee).
+pub(crate) fn budget_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        std::env::var("VICTORY_INDIRECT_BUDGET_SHIFT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(27u32)
+            .clamp(20, 30)
+    })
+}
+
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define BUDGET_SHIFT {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        budget_shift()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

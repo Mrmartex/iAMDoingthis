@@ -699,6 +699,24 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function that sets up a frame register finds its saved
+            // registers through it: one that holds no address of this stack
+            // (sampled in a prologue, or title code using it freely) faulted
+            // here. Stop there instead.
+            // SAFETY: `entry` is a function table entry of `image`, whose
+            // unwind data begins with the version/flags, prologue size, code
+            // count and frame register bytes.
+            let frame_register = unsafe { ((image as usize + (*entry).Anonymous.UnwindData as usize + 3) as *const u8).read() } & 0x0f;
+            if frame_register != 0 {
+                let base = match frame_register {
+                    5 => context.Rbp,
+                    3 => context.Rbx,
+                    _ => 0,
+                } as usize;
+                if base < low || base >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {

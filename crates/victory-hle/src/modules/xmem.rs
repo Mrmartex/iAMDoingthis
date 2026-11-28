@@ -761,6 +761,8 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // Page-mapping copies still queued may map these pages (VICTORY_MAP_ASYNC).
+    victory_gpu::page_mappings_settled();
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -1233,6 +1235,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // The title's mappings in its order with the page-mapping copies it
+    // queued before (VICTORY_MAP_ASYNC).
+    victory_gpu::page_mappings_settled();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1296,6 +1301,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    victory_gpu::page_mappings_settled();
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1358,6 +1364,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    alias_census(ranges);
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
@@ -1394,6 +1401,48 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Diagnostics (`VICTORY_ALIAS_CENSUS=1`): of the pages the GPU's
+/// page-mapping copies change, how many already show what they are to show,
+/// are unmapped, or change; said every 2,000 calls.
+fn alias_census(ranges: &[(u64, u64, u64)]) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_CENSUS").is_some_and(|v| v == "1"));
+    static N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    if !*ON {
+        return;
+    }
+    let (mut same, mut cleared, mut changed, mut empty) = (0, 0, 0, 0);
+    {
+        let physical = physical();
+        for &(to, from, len) in ranges {
+            for k in (0..len as usize).step_by(PAGE) {
+                let there = physical.slice_at(to as usize + k);
+                if from == 0 {
+                    if there.is_some() { cleared += 1 } else { empty += 1 }
+                    continue;
+                }
+                let want = physical.slice_at(from as usize + k);
+                match (there, want) {
+                    (Some(a), Some(b)) if Arc::ptr_eq(&a.section, &b.section) && a.index == b.index => same += 1,
+                    _ => changed += 1,
+                }
+            }
+        }
+    }
+    for (i, n) in [same, cleared, changed, empty].into_iter().enumerate() {
+        N[i].fetch_add(n, Ordering::Relaxed);
+    }
+    if N[4].fetch_add(1, Ordering::Relaxed) % 2000 == 1999 {
+        let n: Vec<u64> = N.iter().take(4).map(|n| n.swap(0, Ordering::Relaxed)).collect();
+        tracing::warn!(
+            same = n[0],
+            cleared = n[1],
+            changed = n[2],
+            already_empty = n[3],
+            "page-mapping copies, last 2000 calls: pages that already showed it, unmapped, changed, unmapped already"
+        );
+    }
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not

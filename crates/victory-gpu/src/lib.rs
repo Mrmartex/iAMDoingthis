@@ -130,6 +130,8 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+/// Waits for the page-mapping copies queued so far (`VICTORY_MAP_ASYNC=1`).
+pub use queue::aside::settled as page_mappings_settled;
 #[cfg(windows)]
 pub use inplace::{pool_in_place, pool_layout, title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
