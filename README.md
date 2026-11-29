@@ -1,12 +1,12 @@
-# iAMDoingthis – VIctory (Belobug RX fork) pro AMD RX 7800 XT
+# iAMDoingthis – VIctory (Belobug RX fork) tuned for AMD RX 7800 XT
 
-Můj nejlepší build VIctory (fork Belobug/VIctory-Belobug-AMD) vyladěný na **Ryzen 5 7600 + RX 7800 XT + 32 GB RAM**.
-Nejlepší stav je **playfair**: VICTORY_FAIR_MAPPING (záseky v cutscénách 1,7 s → 0,3 s) a okna v BAR paměti (volná RAM 3,4 → 6 GB).
+My best VIctory build (fork of Belobug/VIctory-Belobug-AMD), tuned on **Ryzen 5 7600 + RX 7800 XT + 32 GB RAM**.
+The best state is **playfair**: VICTORY_FAIR_MAPPING (cutscene hitches 1.7 s → 0.3 s) and windows in BAR memory (free RAM 3.4 → 6 GB).
 
-- **Spouštění:** `spustit-gta6-seriesx-rychly.bat` (Series X, 1080p + PC FSR 4.1.2). Nastav `GAME_EXE` na svůj `game_scarlett_master.exe`. Repo neobsahuje žádné soubory ze hry.
-- **Build:** profil `play` (fast bez diagnostiky) s `RUSTFLAGS=-C target-cpu=native`, výstup zkopíruj do `target\playfair`.
-- **Výkon:** Series X ~25 fps medián v cutscénách, Series S ~26,5 fps ve stoje.
-- **Všechny testy a měření:** [TESTY.md](TESTY.md)
+- **Run:** `spustit-gta6-seriesx-rychly.bat` (Series X, 1080p + PC FSR 4.1.2). Set `GAME_EXE` to your own `game_scarlett_master.exe`. The repo contains no game files.
+- **Build:** the `play` profile (fast, no diagnostics) with `RUSTFLAGS=-C target-cpu=native`; copy the output to `target\playfair`.
+- **Performance:** Series X ~25 fps median in cutscenes; Series S ~26.5 fps standing.
+- **All tests and measurements:** [TESTS.md](TESTS.md)
 
 ---
 
