@@ -1,3 +1,15 @@
+# iAMDoingthis – VIctory (Belobug RX fork) pro AMD RX 7800 XT
+
+Můj nejlepší build VIctory (fork Belobug/VIctory-Belobug-AMD) vyladěný na **Ryzen 5 7600 + RX 7800 XT + 32 GB RAM**.
+Nejlepší stav je **playfair**: VICTORY_FAIR_MAPPING (záseky v cutscénách 1,7 s → 0,3 s) a okna v BAR paměti (volná RAM 3,4 → 6 GB).
+
+- **Spouštění:** `spustit-gta6-seriesx-rychly.bat` (Series X, 1080p + PC FSR 4.1.2). Nastav `GAME_EXE` na svůj `game_scarlett_master.exe`. Repo neobsahuje žádné soubory ze hry.
+- **Build:** profil `play` (fast bez diagnostiky) s `RUSTFLAGS=-C target-cpu=native`, výstup zkopíruj do `target\playfair`.
+- **Výkon:** Series X ~25 fps medián v cutscénách, Series S ~26,5 fps ve stoje.
+- **Všechny testy a měření:** [TESTY.md](TESTY.md)
+
+---
+
 # VIctory on an RX 7900 XTX
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
