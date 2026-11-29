@@ -9290,6 +9290,20 @@ fn swap_buffers() -> u32 {
     *N.get_or_init(|| std::env::var("VICTORY_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(BUFFERS).clamp(2, 4))
 }
 
+/// Whether the swap chain allows tearing (`VICTORY_TEARING=1`; off): made
+/// with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and presented with
+/// `DXGI_PRESENT_ALLOW_TEARING`, as games with an unlocked frame rate in a
+/// borderless window do (the driver's frame generation, AFMF, is tried with it).
+fn tearing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEARING").is_some_and(|v| v == "1"))
+}
+
+/// The swap chain's flags ([`tearing`]).
+fn swap_flags() -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing() { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9787,7 +9801,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(swap_buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(swap_buffers(), width, height, format, swap_flags())
             };
             match resized {
                 Ok(()) => {
@@ -10002,7 +10016,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let status = p.swap_chain.Present(0, if tearing() { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -10042,6 +10056,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_flags().0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory

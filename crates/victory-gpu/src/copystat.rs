@@ -985,6 +985,10 @@ fn log_memory() {
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
     tracing::info!(
+        diffs = ?crate::descriptor::SHAPE_DIFFS.iter().map(|d| d.load(Relaxed)).collect::<Vec<_>>(),
+        "placed view shapes: words that differ from the shape before"
+    );
+    tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \

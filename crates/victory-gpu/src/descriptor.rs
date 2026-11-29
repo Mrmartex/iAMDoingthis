@@ -1376,6 +1376,11 @@ fn inline() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
 }
 
+/// Per word of a shape (unordered, the resource's 14, the view's 14): how
+/// many new shapes differed there from the one made before them.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SHAPE_DIFFS: [std::sync::atomic::AtomicU64; 29] = [const { std::sync::atomic::AtomicU64::new(0) }; 29];
+
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1445,6 +1450,27 @@ impl Views {
             return None;
         }
         let at = self.shapes.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        if let Some(last) = self.shapes.last() {
+            // Which words a new shape has other than the one before it
+            // (the memory line's census of what makes shapes many).
+            let words = |s: &Shape| -> [u32; 29] {
+                let mut w = [0u32; 29];
+                w[0] = u32::from(s.0);
+                w[1..15].copy_from_slice(&s.1);
+                w[15..].copy_from_slice(&s.2);
+                w
+            };
+            let (old, new) = (words(last), words(&shape));
+            for k in 0..29 {
+                if old[k] != new[k] {
+                    SHAPE_DIFFS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if at % 200_000 == 7 {
+                tracing::info!(?old, ?new, "placed view shapes: one after another");
+            }
+        }
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
@@ -1885,6 +1911,35 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether the filler words of a placed view's descriptions are cleared
+/// before it is recorded (`VICTORY_VIEW_FILLERS=0`: kept, as before). The
+/// title leaves what its stack held in them: the resource description's
+/// words 1 and 13 (after the dimension, and after the flags) and the view's
+/// word 9 (after the union), and of a shader resource view word 3 too
+/// (before the union). Kept, nearly every view of a buffer the title placed
+/// had a shape of its own: some 3,500 new shapes a second while walking on
+/// a Series X, the table of shapes full (4,194,304) after 20 minutes, and
+/// every view after that an entry of the view table that is never let go:
+/// about 4 GB more an hour of play. (`crate::resource` keys placed
+/// textures without words 1 and 13 already.)
+fn clear_fillers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_FILLERS").is_none_or(|v| v != "0"))
+}
+
+/// A placed view's descriptions without their filler words ([`clear_fillers`]).
+fn without_fillers(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    if clear_fillers() {
+        resource[1] = 0;
+        resource[13] = 0;
+        desc[9] = 0;
+        if !unordered {
+            desc[3] = 0;
+        }
+    }
+    (resource, desc)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1895,6 +1950,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_fillers(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1906,6 +1962,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_fillers(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2303,8 +2360,9 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (Filler words clear, as recorded: `clear_fillers`.)
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k == 3 || k == 9 { 0 } else { 0x7a70_0000 + k as u32 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
