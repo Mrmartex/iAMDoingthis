@@ -3692,6 +3692,7 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    let_readers_in();
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
@@ -3706,7 +3707,45 @@ pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    match MAPPING.try_read() {
+        Ok(guard) => return Reading(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => return Reading(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    READERS_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    READERS_WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    Reading(guard)
+}
+
+/// Readers of title memory waiting for [`MAPPING`] ([`title_memory_reading`]).
+static READERS_WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a change of mapping lets readers that wait in first
+/// (`VICTORY_FAIR_MAPPING=0`: not). The title's thread remaps range after
+/// range while streaming and took the lock again before the woken readers
+/// ran: the thread that lands flights waited 0.3-1 s for a texture read-back
+/// (`crate::texback::land`), every submission behind it and the title behind
+/// the fence (bursts of 200-1000 ms frames in the Series X cutscenes).
+fn fair_mapping() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FAIR_MAPPING") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAIR_MAPPING").is_none_or(|v| v != "0"))
+}
+
+/// Before a change of mapping takes [`MAPPING`]: readers that wait get in
+/// first, for at most 2 ms.
+fn let_readers_in() {
+    if !fair_mapping() || READERS_WAITING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while READERS_WAITING.load(std::sync::atomic::Ordering::SeqCst) != 0 && started.elapsed().as_micros() < 2000 {
+        std::thread::yield_now();
+    }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the

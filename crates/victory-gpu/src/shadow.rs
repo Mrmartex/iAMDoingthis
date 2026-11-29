@@ -338,6 +338,10 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// Whether [`card_dirty`] reads each copy's flag before raising it
 /// (`VICTORY_CARDED_FLAGS=1`; off by default).
 fn carded_flags() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARDED_FLAGS") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARDED_FLAGS").is_some_and(|v| v == "1"))
 }
