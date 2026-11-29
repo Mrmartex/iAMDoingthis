@@ -2,6 +2,7 @@
 rem Belobug rx9070xt (VIctory-7900XTX base + Belobug RDNA fixes), Series S profile,
 rem v7900 safe settings: faces drawn, ~16.8 fps median, p90 82 ms (2026-11-26).
 cd /d "%~dp0"
+if not defined GAME_EXE set GAME_EXE=C:\path\to\game_scarlett_master.exe
 set VICTORY_CACHE_DIR=%USERPROFILE%\Desktop\belobug-rx-cache
 set VICTORY_TEXTURE_NO_WAIT=1
 set VICTORY_RELAY=2
@@ -28,5 +29,5 @@ rem FPS panel in the upper left corner (F3 shows/hides it).
 set VICTORY_PANEL=1
 rem Borderless full screen 40 s after the start (Alt+Enter freezes it).
 start "" /min powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Start-Sleep 40; & '%~dp0borderless.ps1'"
-target\diag\victory.exe run "C:\Users\Hejna\Desktop\gta 6\GTA6.Xbox.v1.0.2.1\GTA6.Xbox.v1.0.2.1\game_scarlett_master.exe" --console series-s --execute
+target\diag\victory.exe run "%GAME_EXE%" --console series-s --execute
 pause
