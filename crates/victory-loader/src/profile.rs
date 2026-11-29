@@ -88,7 +88,8 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
             choose_at = round + CHOOSE;
             choose(&mut threads, &mut chosen);
         }
-        let phase = phase();
+        // With `VICTORY_PROFILE_SECONDS=1`: the second of the run in the phase's upper bits.
+        let phase = if seconds_kept() { phase() | (start.elapsed().as_secs() as u32) << 8 } else { phase() };
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
@@ -192,4 +193,9 @@ mod tests {
         assert_eq!(asked("-1,160,5,x"), None);
         assert_eq!(asked("1,160,0,x"), None);
     }
+}
+
+fn seconds_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROFILE_SECONDS").is_some_and(|v| v == "1"))
 }
